@@ -1103,21 +1103,20 @@ func (d *driver) getStorageClass() *string {
 	return aws.String(d.StorageClass)
 }
 
-// writer attempts to upload parts to S3 in a buffered fashion where the last
-// part is at least as large as the chunksize, so the multipart upload could be
-// cleanly resumed in the future. This is violated if Close is called after less
-// than a full chunk is written.
+// writer uploads parts to S3 in a buffered fashion where the length of each
+// part is the configured chunksize, excluding the last part which may be
+// smaller and never larger. This keeps multipart uploads compatible with S3
+// implementations that require consistent part sizes.
 type writer struct {
-	driver      *driver
-	key         string
-	uploadID    string
-	parts       []*s3.Part
-	size        int64
-	readyPart   []byte
-	pendingPart []byte
-	closed      bool
-	committed   bool
-	cancelled   bool
+	driver    *driver
+	key       string
+	uploadID  string
+	parts     []*s3.Part
+	size      int64
+	buf       *bytes.Buffer
+	closed    bool
+	committed bool
+	cancelled bool
 }
 
 func (d *driver) newWriter(key, uploadID string, parts []*s3.Part) storagedriver.FileWriter {
@@ -1131,6 +1130,7 @@ func (d *driver) newWriter(key, uploadID string, parts []*s3.Part) storagedriver
 		uploadID: uploadID,
 		parts:    parts,
 		size:     size,
+		buf:      &bytes.Buffer{},
 	}
 }
 
@@ -1141,12 +1141,8 @@ func (a completedParts) Swap(i, j int)      { a[i], a[j] = a[j], a[i] }
 func (a completedParts) Less(i, j int) bool { return *a[i].PartNumber < *a[j].PartNumber }
 
 func (w *writer) Write(p []byte) (int, error) {
-	if w.closed {
-		return 0, fmt.Errorf("already closed")
-	} else if w.committed {
-		return 0, fmt.Errorf("already committed")
-	} else if w.cancelled {
-		return 0, fmt.Errorf("already cancelled")
+	if err := w.done(); err != nil {
+		return 0, err
 	}
 
 	// If the last written part is smaller than minChunkSize, we need to make a
@@ -1203,9 +1199,8 @@ func (w *writer) Write(p []byte) (int, error) {
 				return 0, err
 			}
 			defer resp.Body.Close()
-			w.parts = nil
-			w.readyPart, err = ioutil.ReadAll(resp.Body)
-			if err != nil {
+			w.reset()
+			if _, err := io.Copy(w.buf, resp.Body); err != nil {
 				return 0, err
 			}
 		} else {
@@ -1230,40 +1225,14 @@ func (w *writer) Write(p []byte) (int, error) {
 		}
 	}
 
-	var n int
+	n, _ := w.buf.Write(p)
 
-	for len(p) > 0 {
-		// If no parts are ready to write, fill up the first part
-		if neededBytes := int(w.driver.ChunkSize) - len(w.readyPart); neededBytes > 0 {
-			if len(p) >= neededBytes {
-				w.readyPart = append(w.readyPart, p[:neededBytes]...)
-				n += neededBytes
-				p = p[neededBytes:]
-			} else {
-				w.readyPart = append(w.readyPart, p...)
-				n += len(p)
-				p = nil
-			}
-		}
-
-		if neededBytes := int(w.driver.ChunkSize) - len(w.pendingPart); neededBytes > 0 {
-			if len(p) >= neededBytes {
-				w.pendingPart = append(w.pendingPart, p[:neededBytes]...)
-				n += neededBytes
-				p = p[neededBytes:]
-				err := w.flushPart()
-				if err != nil {
-					w.size += int64(n)
-					return n, err
-				}
-			} else {
-				w.pendingPart = append(w.pendingPart, p...)
-				n += len(p)
-				p = nil
-			}
+	for w.buf.Len() >= int(w.driver.ChunkSize) {
+		if err := w.flushPart(); err != nil {
+			return 0, err
 		}
 	}
-	w.size += int64(n)
+
 	return n, nil
 }
 
@@ -1280,10 +1249,8 @@ func (w *writer) Close() error {
 }
 
 func (w *writer) Cancel() error {
-	if w.closed {
-		return fmt.Errorf("already closed")
-	} else if w.committed {
-		return fmt.Errorf("already committed")
+	if err := w.done(); err != nil {
+		return err
 	}
 	w.cancelled = true
 	_, err := w.driver.S3.AbortMultipartUpload(&s3.AbortMultipartUploadInput{
@@ -1295,12 +1262,8 @@ func (w *writer) Cancel() error {
 }
 
 func (w *writer) Commit() error {
-	if w.closed {
-		return fmt.Errorf("already closed")
-	} else if w.committed {
-		return fmt.Errorf("already committed")
-	} else if w.cancelled {
-		return fmt.Errorf("already cancelled")
+	if err := w.done(); err != nil {
+		return err
 	}
 	err := w.flushPart()
 	if err != nil {
@@ -1337,27 +1300,29 @@ func (w *writer) Commit() error {
 	return nil
 }
 
-// flushPart flushes buffers to write a part to S3.
-// Only called by Write (with both buffers full) and Close/Commit (always)
+func (w *writer) reset() {
+	w.buf.Reset()
+	w.parts = nil
+	w.size = 0
+}
+
+// flushPart writes at most one configured chunk from the buffer to S3.
+// It is called by Write when a full chunk is buffered and by Close/Commit
+// to flush any remaining final part.
 func (w *writer) flushPart() error {
-	if len(w.readyPart) == 0 && len(w.pendingPart) == 0 {
-		// nothing to write
+	if w.buf.Len() == 0 {
 		return nil
 	}
-	if len(w.pendingPart) < int(w.driver.ChunkSize) {
-		// closing with a small pending part
-		// combine ready and pending to avoid writing a small part
-		w.readyPart = append(w.readyPart, w.pendingPart...)
-		w.pendingPart = nil
-	}
 
+	part := bytes.NewReader(w.buf.Next(int(w.driver.ChunkSize)))
+	partSize := part.Len()
 	partNumber := aws.Int64(int64(len(w.parts) + 1))
 	resp, err := w.driver.S3.UploadPart(&s3.UploadPartInput{
 		Bucket:     aws.String(w.driver.Bucket),
 		Key:        aws.String(w.key),
 		PartNumber: partNumber,
 		UploadId:   aws.String(w.uploadID),
-		Body:       bytes.NewReader(w.readyPart),
+		Body:       part,
 	})
 	if err != nil {
 		return err
@@ -1365,9 +1330,20 @@ func (w *writer) flushPart() error {
 	w.parts = append(w.parts, &s3.Part{
 		ETag:       resp.ETag,
 		PartNumber: partNumber,
-		Size:       aws.Int64(int64(len(w.readyPart))),
+		Size:       aws.Int64(int64(partSize)),
 	})
-	w.readyPart = w.pendingPart
-	w.pendingPart = nil
+	w.size += int64(partSize)
+	return nil
+}
+
+func (w *writer) done() error {
+	switch {
+	case w.closed:
+		return fmt.Errorf("already closed")
+	case w.committed:
+		return fmt.Errorf("already committed")
+	case w.cancelled:
+		return fmt.Errorf("already cancelled")
+	}
 	return nil
 }

@@ -3,14 +3,21 @@ package s3
 import (
 	"bytes"
 	"crypto/rand"
+	"fmt"
 	"io/ioutil"
+	"net/http"
+	"net/http/httptest"
 	"os"
+	"reflect"
 	"strconv"
+	"sync"
 	"testing"
 
 	"gopkg.in/check.v1"
 
 	"github.com/aws/aws-sdk-go/aws"
+	"github.com/aws/aws-sdk-go/aws/credentials"
+	"github.com/aws/aws-sdk-go/aws/session"
 	"github.com/aws/aws-sdk-go/service/s3"
 
 	"github.com/docker/distribution/context"
@@ -23,6 +30,76 @@ func Test(t *testing.T) { check.TestingT(t) }
 
 var s3DriverConstructor func(rootDirectory, storageClass string) (*Driver, error)
 var skipS3 func() string
+
+func TestWriterUploadsFixedSizeParts(t *testing.T) {
+	var mu sync.Mutex
+	var partSizes []int
+
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPut || r.URL.Query().Get("partNumber") == "" {
+			http.Error(w, "unexpected S3 request", http.StatusBadRequest)
+			return
+		}
+
+		body, err := ioutil.ReadAll(r.Body)
+		if err != nil {
+			http.Error(w, "failed to read upload part body", http.StatusInternalServerError)
+			return
+		}
+
+		mu.Lock()
+		partSizes = append(partSizes, len(body))
+		mu.Unlock()
+
+		w.Header().Set("ETag", fmt.Sprintf("%q", r.URL.Query().Get("partNumber")))
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer server.Close()
+
+	config := aws.NewConfig().
+		WithCredentials(credentials.NewStaticCredentials("access", "secret", "")).
+		WithDisableSSL(true).
+		WithEndpoint(server.URL).
+		WithRegion("us-east-1").
+		WithS3ForcePathStyle(true)
+
+	awsSession, err := session.NewSession(config)
+	if err != nil {
+		t.Fatalf("failed to create AWS session: %v", err)
+	}
+
+	driver := &driver{
+		S3:        s3.New(awsSession),
+		Bucket:    "bucket",
+		ChunkSize: 10,
+	}
+
+	writer := driver.newWriter("key", "upload-id", nil)
+	contents := bytes.Repeat([]byte("x"), 25)
+
+	n, err := writer.Write(contents)
+	if err != nil {
+		t.Fatalf("unexpected write error: %v", err)
+	}
+	if n != len(contents) {
+		t.Fatalf("unexpected write count: got %d, want %d", n, len(contents))
+	}
+
+	if err := writer.Close(); err != nil {
+		t.Fatalf("unexpected close error: %v", err)
+	}
+
+	expectedPartSizes := []int{10, 10, 5}
+	mu.Lock()
+	gotPartSizes := append([]int(nil), partSizes...)
+	mu.Unlock()
+	if !reflect.DeepEqual(gotPartSizes, expectedPartSizes) {
+		t.Fatalf("unexpected upload part sizes: got %v, want %v", gotPartSizes, expectedPartSizes)
+	}
+	if writer.Size() != int64(len(contents)) {
+		t.Fatalf("unexpected writer size: got %d, want %d", writer.Size(), len(contents))
+	}
+}
 
 func init() {
 	accessKey := os.Getenv("AWS_ACCESS_KEY")
