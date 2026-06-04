@@ -12,6 +12,7 @@ import (
 	"strconv"
 	"sync"
 	"testing"
+	"time"
 
 	"gopkg.in/check.v1"
 
@@ -31,11 +32,36 @@ func Test(t *testing.T) { check.TestingT(t) }
 var s3DriverConstructor func(rootDirectory, storageClass string) (*Driver, error)
 var skipS3 func() string
 
+func newTestDriver(t *testing.T, handler http.Handler, chunkSize, multipartUploadMaxConcurrency int64) (*driver, func()) {
+	server := httptest.NewServer(handler)
+
+	config := aws.NewConfig().
+		WithCredentials(credentials.NewStaticCredentials("access", "secret", "")).
+		WithDisableSSL(true).
+		WithEndpoint(server.URL).
+		WithRegion("us-east-1").
+		WithS3ForcePathStyle(true).
+		WithMaxRetries(0)
+
+	awsSession, err := session.NewSession(config)
+	if err != nil {
+		server.Close()
+		t.Fatalf("failed to create AWS session: %v", err)
+	}
+
+	return &driver{
+		S3:                            s3.New(awsSession),
+		Bucket:                        "bucket",
+		ChunkSize:                     chunkSize,
+		MultipartUploadMaxConcurrency: multipartUploadMaxConcurrency,
+	}, server.Close
+}
+
 func TestWriterUploadsFixedSizeParts(t *testing.T) {
 	var mu sync.Mutex
 	var partSizes []int
 
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	driver, cleanup := newTestDriver(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodPut || r.URL.Query().Get("partNumber") == "" {
 			http.Error(w, "unexpected S3 request", http.StatusBadRequest)
 			return
@@ -53,26 +79,8 @@ func TestWriterUploadsFixedSizeParts(t *testing.T) {
 
 		w.Header().Set("ETag", fmt.Sprintf("%q", r.URL.Query().Get("partNumber")))
 		w.WriteHeader(http.StatusOK)
-	}))
-	defer server.Close()
-
-	config := aws.NewConfig().
-		WithCredentials(credentials.NewStaticCredentials("access", "secret", "")).
-		WithDisableSSL(true).
-		WithEndpoint(server.URL).
-		WithRegion("us-east-1").
-		WithS3ForcePathStyle(true)
-
-	awsSession, err := session.NewSession(config)
-	if err != nil {
-		t.Fatalf("failed to create AWS session: %v", err)
-	}
-
-	driver := &driver{
-		S3:        s3.New(awsSession),
-		Bucket:    "bucket",
-		ChunkSize: 10,
-	}
+	}), 10, 1)
+	defer cleanup()
 
 	writer := driver.newWriter("key", "upload-id", nil)
 	contents := bytes.Repeat([]byte("x"), 25)
@@ -98,6 +106,204 @@ func TestWriterUploadsFixedSizeParts(t *testing.T) {
 	}
 	if writer.Size() != int64(len(contents)) {
 		t.Fatalf("unexpected writer size: got %d, want %d", writer.Size(), len(contents))
+	}
+}
+
+func TestWriterUploadsPartsConcurrently(t *testing.T) {
+	part1Started := make(chan struct{})
+	part2Started := make(chan struct{})
+	handlerErr := make(chan error, 1)
+
+	driver, cleanup := newTestDriver(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPut || r.URL.Query().Get("partNumber") == "" {
+			http.Error(w, "unexpected S3 request", http.StatusBadRequest)
+			return
+		}
+
+		if _, err := ioutil.ReadAll(r.Body); err != nil {
+			http.Error(w, "failed to read upload part body", http.StatusInternalServerError)
+			return
+		}
+
+		switch r.URL.Query().Get("partNumber") {
+		case "1":
+			close(part1Started)
+			select {
+			case <-part2Started:
+			case <-time.After(2 * time.Second):
+				err := fmt.Errorf("part 2 did not start while part 1 was still uploading")
+				select {
+				case handlerErr <- err:
+				default:
+				}
+				http.Error(w, err.Error(), http.StatusInternalServerError)
+				return
+			}
+		case "2":
+			select {
+			case <-part1Started:
+			case <-time.After(2 * time.Second):
+				err := fmt.Errorf("part 1 did not start before part 2")
+				select {
+				case handlerErr <- err:
+				default:
+				}
+				http.Error(w, err.Error(), http.StatusInternalServerError)
+				return
+			}
+			close(part2Started)
+		}
+
+		w.Header().Set("ETag", fmt.Sprintf("%q", r.URL.Query().Get("partNumber")))
+		w.WriteHeader(http.StatusOK)
+	}), 10, 2)
+	defer cleanup()
+
+	writer := driver.newWriter("key", "upload-id", nil)
+	contents := bytes.Repeat([]byte("x"), 20)
+
+	n, err := writer.Write(contents)
+	if err != nil {
+		t.Fatalf("unexpected write error: %v", err)
+	}
+	if n != len(contents) {
+		t.Fatalf("unexpected write count: got %d, want %d", n, len(contents))
+	}
+
+	if err := writer.Close(); err != nil {
+		t.Fatalf("unexpected close error: %v", err)
+	}
+
+	select {
+	case err := <-handlerErr:
+		t.Fatal(err)
+	default:
+	}
+}
+
+func TestWriterUploadsMultipleWritesWithInFlightParts(t *testing.T) {
+	part1Started := make(chan struct{})
+	unblockPart1 := make(chan struct{})
+
+	driver, cleanup := newTestDriver(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPut || r.URL.Query().Get("partNumber") == "" {
+			http.Error(w, "unexpected S3 request", http.StatusBadRequest)
+			return
+		}
+
+		if _, err := ioutil.ReadAll(r.Body); err != nil {
+			http.Error(w, "failed to read upload part body", http.StatusInternalServerError)
+			return
+		}
+
+		if r.URL.Query().Get("partNumber") == "1" {
+			close(part1Started)
+			select {
+			case <-unblockPart1:
+			case <-time.After(2 * time.Second):
+				http.Error(w, "timed out waiting to unblock part 1", http.StatusInternalServerError)
+				return
+			}
+		}
+
+		w.Header().Set("ETag", fmt.Sprintf("%q", r.URL.Query().Get("partNumber")))
+		w.WriteHeader(http.StatusOK)
+	}), 10, 2)
+	defer cleanup()
+
+	writer := driver.newWriter("key", "upload-id", nil)
+
+	if n, err := writer.Write(bytes.Repeat([]byte("x"), 10)); err != nil {
+		t.Fatalf("unexpected first write error: %v", err)
+	} else if n != 10 {
+		t.Fatalf("unexpected first write count: got %d, want 10", n)
+	}
+
+	select {
+	case <-part1Started:
+	case <-time.After(2 * time.Second):
+		t.Fatalf("part 1 did not start")
+	}
+
+	if n, err := writer.Write(bytes.Repeat([]byte("y"), 10)); err != nil {
+		t.Fatalf("unexpected second write error: %v", err)
+	} else if n != 10 {
+		t.Fatalf("unexpected second write count: got %d, want 10", n)
+	}
+
+	close(unblockPart1)
+	if err := writer.Close(); err != nil {
+		t.Fatalf("unexpected close error: %v", err)
+	}
+}
+
+func TestWriterCloseReturnsAsyncUploadPartError(t *testing.T) {
+	driver, cleanup := newTestDriver(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPut || r.URL.Query().Get("partNumber") == "" {
+			http.Error(w, "unexpected S3 request", http.StatusBadRequest)
+			return
+		}
+
+		if _, err := ioutil.ReadAll(r.Body); err != nil {
+			http.Error(w, "failed to read upload part body", http.StatusInternalServerError)
+			return
+		}
+
+		http.Error(w, "upload failed", http.StatusInternalServerError)
+	}), 10, 2)
+	defer cleanup()
+
+	writer := driver.newWriter("key", "upload-id", nil)
+	contents := bytes.Repeat([]byte("x"), 10)
+
+	n, err := writer.Write(contents)
+	if err != nil {
+		t.Fatalf("unexpected write error: %v", err)
+	}
+	if n != len(contents) {
+		t.Fatalf("unexpected write count: got %d, want %d", n, len(contents))
+	}
+
+	if err := writer.Close(); err == nil {
+		t.Fatalf("expected close to return upload part error")
+	}
+}
+
+func TestFromParametersMultipartUploadMaxConcurrency(t *testing.T) {
+	parameters := map[string]interface{}{
+		"region":  "us-east-1",
+		"bucket":  "bucket",
+		"encrypt": false,
+	}
+
+	d, err := FromParameters(parameters)
+	if err != nil {
+		t.Fatalf("unexpected FromParameters error: %v", err)
+	}
+
+	unwrapped := d.baseEmbed.Base.StorageDriver.(*driver)
+	if unwrapped.MultipartUploadMaxConcurrency != defaultMultipartUploadMaxConcurrency {
+		t.Fatalf("unexpected default multipart upload max concurrency: got %d, want %d", unwrapped.MultipartUploadMaxConcurrency, defaultMultipartUploadMaxConcurrency)
+	}
+
+	parameters["multipartuploadmaxconcurrency"] = 7
+	d, err = FromParameters(parameters)
+	if err != nil {
+		t.Fatalf("unexpected FromParameters error: %v", err)
+	}
+	unwrapped = d.baseEmbed.Base.StorageDriver.(*driver)
+	if unwrapped.MultipartUploadMaxConcurrency != 7 {
+		t.Fatalf("unexpected multipart upload max concurrency: got %d, want 7", unwrapped.MultipartUploadMaxConcurrency)
+	}
+
+	parameters["multipartuploadmaxconcurrency"] = 101
+	if _, err := FromParameters(parameters); err == nil {
+		t.Fatalf("expected multipartuploadmaxconcurrency above 100 to fail")
+	}
+
+	parameters["multipartuploadmaxconcurrency"] = 0
+	if _, err := FromParameters(parameters); err == nil {
+		t.Fatalf("expected multipartuploadmaxconcurrency below 1 to fail")
 	}
 }
 
@@ -165,6 +371,7 @@ func init() {
 			skipVerifyBool,
 			v4Bool,
 			minChunkSize,
+			defaultMultipartUploadMaxConcurrency,
 			defaultMultipartCopyChunkSize,
 			defaultMultipartCopyMaxConcurrency,
 			defaultMultipartCopyThresholdSize,
