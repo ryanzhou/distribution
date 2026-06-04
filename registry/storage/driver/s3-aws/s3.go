@@ -24,6 +24,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/aws/aws-sdk-go/aws"
@@ -64,6 +65,14 @@ const (
 	// of concurrent Upload Part - Copy operations for a multipart copy.
 	defaultMultipartCopyMaxConcurrency = 100
 
+	// defaultMultipartUploadMaxConcurrency defines the default maximum number
+	// of concurrent Upload Part operations for a multipart upload.
+	defaultMultipartUploadMaxConcurrency = 10
+
+	// maxMultipartUploadMaxConcurrency defines the maximum supported number
+	// of concurrent Upload Part operations for a multipart upload.
+	maxMultipartUploadMaxConcurrency = 100
+
 	// defaultMultipartCopyThresholdSize defines the default object size
 	// above which multipart copy will be used. (PUT Object - Copy is used
 	// for objects at or below this size.)  Empirically, 32 MB is optimal.
@@ -84,25 +93,26 @@ var validObjectACLs = map[string]struct{}{}
 
 // DriverParameters A struct that encapsulates all of the driver parameters after all values have been set
 type DriverParameters struct {
-	AccessKey                   string
-	SecretKey                   string
-	Bucket                      string
-	Region                      string
-	RegionEndpoint              string
-	Encrypt                     bool
-	KeyID                       string
-	Secure                      bool
-	SkipVerify                  bool
-	V4Auth                      bool
-	ChunkSize                   int64
-	MultipartCopyChunkSize      int64
-	MultipartCopyMaxConcurrency int64
-	MultipartCopyThresholdSize  int64
-	RootDirectory               string
-	StorageClass                string
-	UserAgent                   string
-	ObjectACL                   string
-	SessionToken                string
+	AccessKey                     string
+	SecretKey                     string
+	Bucket                        string
+	Region                        string
+	RegionEndpoint                string
+	Encrypt                       bool
+	KeyID                         string
+	Secure                        bool
+	SkipVerify                    bool
+	V4Auth                        bool
+	ChunkSize                     int64
+	MultipartUploadMaxConcurrency int64
+	MultipartCopyChunkSize        int64
+	MultipartCopyMaxConcurrency   int64
+	MultipartCopyThresholdSize    int64
+	RootDirectory                 string
+	StorageClass                  string
+	UserAgent                     string
+	ObjectACL                     string
+	SessionToken                  string
 }
 
 func init() {
@@ -140,17 +150,18 @@ func (factory *s3DriverFactory) Create(parameters map[string]interface{}) (stora
 var _ storagedriver.StorageDriver = &driver{}
 
 type driver struct {
-	S3                          *s3.S3
-	Bucket                      string
-	ChunkSize                   int64
-	Encrypt                     bool
-	KeyID                       string
-	MultipartCopyChunkSize      int64
-	MultipartCopyMaxConcurrency int64
-	MultipartCopyThresholdSize  int64
-	RootDirectory               string
-	StorageClass                string
-	ObjectACL                   string
+	S3                            *s3.S3
+	Bucket                        string
+	ChunkSize                     int64
+	MultipartUploadMaxConcurrency int64
+	Encrypt                       bool
+	KeyID                         string
+	MultipartCopyChunkSize        int64
+	MultipartCopyMaxConcurrency   int64
+	MultipartCopyThresholdSize    int64
+	RootDirectory                 string
+	StorageClass                  string
+	ObjectACL                     string
 }
 
 type baseEmbed struct {
@@ -283,6 +294,11 @@ func FromParameters(parameters map[string]interface{}) (*Driver, error) {
 		return nil, err
 	}
 
+	multipartUploadMaxConcurrency, err := getParameterAsInt64(parameters, "multipartuploadmaxconcurrency", defaultMultipartUploadMaxConcurrency, 1, maxMultipartUploadMaxConcurrency)
+	if err != nil {
+		return nil, err
+	}
+
 	multipartCopyChunkSize, err := getParameterAsInt64(parameters, "multipartcopychunksize", defaultMultipartCopyChunkSize, minChunkSize, maxChunkSize)
 	if err != nil {
 		return nil, err
@@ -355,6 +371,7 @@ func FromParameters(parameters map[string]interface{}) (*Driver, error) {
 		skipVerifyBool,
 		v4Bool,
 		chunkSize,
+		multipartUploadMaxConcurrency,
 		multipartCopyChunkSize,
 		multipartCopyMaxConcurrency,
 		multipartCopyThresholdSize,
@@ -478,17 +495,18 @@ func New(params DriverParameters) (*Driver, error) {
 	// }
 
 	d := &driver{
-		S3:                          s3obj,
-		Bucket:                      params.Bucket,
-		ChunkSize:                   params.ChunkSize,
-		Encrypt:                     params.Encrypt,
-		KeyID:                       params.KeyID,
-		MultipartCopyChunkSize:      params.MultipartCopyChunkSize,
-		MultipartCopyMaxConcurrency: params.MultipartCopyMaxConcurrency,
-		MultipartCopyThresholdSize:  params.MultipartCopyThresholdSize,
-		RootDirectory:               params.RootDirectory,
-		StorageClass:                params.StorageClass,
-		ObjectACL:                   params.ObjectACL,
+		S3:                            s3obj,
+		Bucket:                        params.Bucket,
+		ChunkSize:                     params.ChunkSize,
+		MultipartUploadMaxConcurrency: params.MultipartUploadMaxConcurrency,
+		Encrypt:                       params.Encrypt,
+		KeyID:                         params.KeyID,
+		MultipartCopyChunkSize:        params.MultipartCopyChunkSize,
+		MultipartCopyMaxConcurrency:   params.MultipartCopyMaxConcurrency,
+		MultipartCopyThresholdSize:    params.MultipartCopyThresholdSize,
+		RootDirectory:                 params.RootDirectory,
+		StorageClass:                  params.StorageClass,
+		ObjectACL:                     params.ObjectACL,
 	}
 
 	return &Driver{
@@ -1117,20 +1135,40 @@ type writer struct {
 	closed    bool
 	committed bool
 	cancelled bool
+
+	resumeChecked  bool
+	nextPartNumber int64
+	uploadLimiter  chan struct{}
+	uploadWG       sync.WaitGroup
+	uploadMu       sync.Mutex
+	uploadErr      error
 }
 
 func (d *driver) newWriter(key, uploadID string, parts []*s3.Part) storagedriver.FileWriter {
 	var size int64
+	nextPartNumber := int64(1)
 	for _, part := range parts {
 		size += *part.Size
+		if part.PartNumber != nil && *part.PartNumber >= nextPartNumber {
+			nextPartNumber = *part.PartNumber + 1
+		}
+	}
+	multipartUploadMaxConcurrency := d.MultipartUploadMaxConcurrency
+	if multipartUploadMaxConcurrency < 1 {
+		multipartUploadMaxConcurrency = defaultMultipartUploadMaxConcurrency
+	}
+	if multipartUploadMaxConcurrency > maxMultipartUploadMaxConcurrency {
+		multipartUploadMaxConcurrency = maxMultipartUploadMaxConcurrency
 	}
 	return &writer{
-		driver:   d,
-		key:      key,
-		uploadID: uploadID,
-		parts:    parts,
-		size:     size,
-		buf:      &bytes.Buffer{},
+		driver:         d,
+		key:            key,
+		uploadID:       uploadID,
+		parts:          parts,
+		size:           size,
+		buf:            &bytes.Buffer{},
+		nextPartNumber: nextPartNumber,
+		uploadLimiter:  make(chan struct{}, int(multipartUploadMaxConcurrency)),
 	}
 }
 
@@ -1144,95 +1182,116 @@ func (w *writer) Write(p []byte) (int, error) {
 	if err := w.done(); err != nil {
 		return 0, err
 	}
+	if err := w.firstUploadErr(); err != nil {
+		return 0, err
+	}
 
 	// If the last written part is smaller than minChunkSize, we need to make a
 	// new multipart upload :sadface:
-	if len(w.parts) > 0 && int(*w.parts[len(w.parts)-1].Size) < minChunkSize {
-		var completedUploadedParts completedParts
-		for _, part := range w.parts {
-			completedUploadedParts = append(completedUploadedParts, &s3.CompletedPart{
-				ETag:       part.ETag,
-				PartNumber: part.PartNumber,
-			})
-		}
+	if !w.resumeChecked {
+		if len(w.parts) > 0 && int(*w.parts[len(w.parts)-1].Size) < minChunkSize {
+			var completedUploadedParts completedParts
+			for _, part := range w.parts {
+				completedUploadedParts = append(completedUploadedParts, &s3.CompletedPart{
+					ETag:       part.ETag,
+					PartNumber: part.PartNumber,
+				})
+			}
 
-		sort.Sort(completedUploadedParts)
+			sort.Sort(completedUploadedParts)
 
-		_, err := w.driver.S3.CompleteMultipartUpload(&s3.CompleteMultipartUploadInput{
-			Bucket:   aws.String(w.driver.Bucket),
-			Key:      aws.String(w.key),
-			UploadId: aws.String(w.uploadID),
-			MultipartUpload: &s3.CompletedMultipartUpload{
-				Parts: completedUploadedParts,
-			},
-		})
-		if err != nil {
-			w.driver.S3.AbortMultipartUpload(&s3.AbortMultipartUploadInput{
+			_, err := w.driver.S3.CompleteMultipartUpload(&s3.CompleteMultipartUploadInput{
 				Bucket:   aws.String(w.driver.Bucket),
 				Key:      aws.String(w.key),
 				UploadId: aws.String(w.uploadID),
-			})
-			return 0, err
-		}
-
-		resp, err := w.driver.S3.CreateMultipartUpload(&s3.CreateMultipartUploadInput{
-			Bucket:               aws.String(w.driver.Bucket),
-			Key:                  aws.String(w.key),
-			ContentType:          w.driver.getContentType(),
-			ACL:                  w.driver.getACL(),
-			ServerSideEncryption: w.driver.getEncryptionMode(),
-			StorageClass:         w.driver.getStorageClass(),
-		})
-		if err != nil {
-			return 0, err
-		}
-		w.uploadID = *resp.UploadId
-
-		// If the entire written file is smaller than minChunkSize, we need to make
-		// a new part from scratch :double sad face:
-		if w.size < minChunkSize {
-			resp, err := w.driver.S3.GetObject(&s3.GetObjectInput{
-				Bucket: aws.String(w.driver.Bucket),
-				Key:    aws.String(w.key),
-			})
-			if err != nil {
-				return 0, err
-			}
-			defer resp.Body.Close()
-			w.reset()
-			if _, err := io.Copy(w.buf, resp.Body); err != nil {
-				return 0, err
-			}
-		} else {
-			// Otherwise we can use the old file as the new first part
-			copyPartResp, err := w.driver.S3.UploadPartCopy(&s3.UploadPartCopyInput{
-				Bucket:     aws.String(w.driver.Bucket),
-				CopySource: aws.String(w.driver.Bucket + "/" + w.key),
-				Key:        aws.String(w.key),
-				PartNumber: aws.Int64(1),
-				UploadId:   resp.UploadId,
-			})
-			if err != nil {
-				return 0, err
-			}
-			w.parts = []*s3.Part{
-				{
-					ETag:       copyPartResp.CopyPartResult.ETag,
-					PartNumber: aws.Int64(1),
-					Size:       aws.Int64(w.size),
+				MultipartUpload: &s3.CompletedMultipartUpload{
+					Parts: completedUploadedParts,
 				},
+			})
+			if err != nil {
+				w.driver.S3.AbortMultipartUpload(&s3.AbortMultipartUploadInput{
+					Bucket:   aws.String(w.driver.Bucket),
+					Key:      aws.String(w.key),
+					UploadId: aws.String(w.uploadID),
+				})
+				return 0, err
+			}
+
+			resp, err := w.driver.S3.CreateMultipartUpload(&s3.CreateMultipartUploadInput{
+				Bucket:               aws.String(w.driver.Bucket),
+				Key:                  aws.String(w.key),
+				ContentType:          w.driver.getContentType(),
+				ACL:                  w.driver.getACL(),
+				ServerSideEncryption: w.driver.getEncryptionMode(),
+				StorageClass:         w.driver.getStorageClass(),
+			})
+			if err != nil {
+				return 0, err
+			}
+			w.uploadID = *resp.UploadId
+
+			// If the entire written file is smaller than minChunkSize, we need to make
+			// a new part from scratch :double sad face:
+			if w.size < minChunkSize {
+				resp, err := w.driver.S3.GetObject(&s3.GetObjectInput{
+					Bucket: aws.String(w.driver.Bucket),
+					Key:    aws.String(w.key),
+				})
+				if err != nil {
+					return 0, err
+				}
+				defer resp.Body.Close()
+				w.reset()
+				if _, err := io.Copy(w.buf, resp.Body); err != nil {
+					return 0, err
+				}
+				w.size = int64(w.buf.Len())
+			} else {
+				// Otherwise we can use the old file as the new first part
+				copyPartResp, err := w.driver.S3.UploadPartCopy(&s3.UploadPartCopyInput{
+					Bucket:     aws.String(w.driver.Bucket),
+					CopySource: aws.String(w.driver.Bucket + "/" + w.key),
+					Key:        aws.String(w.key),
+					PartNumber: aws.Int64(1),
+					UploadId:   resp.UploadId,
+				})
+				if err != nil {
+					return 0, err
+				}
+				w.parts = []*s3.Part{
+					{
+						ETag:       copyPartResp.CopyPartResult.ETag,
+						PartNumber: aws.Int64(1),
+						Size:       aws.Int64(w.size),
+					},
+				}
+				w.nextPartNumber = 2
+			}
+		}
+		w.resumeChecked = true
+	}
+
+	var n int
+	for len(p) > 0 {
+		neededBytes := int(w.driver.ChunkSize) - w.buf.Len()
+		if neededBytes > len(p) {
+			neededBytes = len(p)
+		}
+
+		if neededBytes > 0 {
+			_, _ = w.buf.Write(p[:neededBytes])
+			n += neededBytes
+			p = p[neededBytes:]
+		}
+
+		if w.buf.Len() >= int(w.driver.ChunkSize) {
+			if err := w.flushPart(); err != nil {
+				return 0, err
 			}
 		}
 	}
 
-	n, _ := w.buf.Write(p)
-
-	for w.buf.Len() >= int(w.driver.ChunkSize) {
-		if err := w.flushPart(); err != nil {
-			return 0, err
-		}
-	}
-
+	w.size += int64(n)
 	return n, nil
 }
 
@@ -1245,7 +1304,13 @@ func (w *writer) Close() error {
 		return fmt.Errorf("already closed")
 	}
 	w.closed = true
-	return w.flushPart()
+	if w.cancelled {
+		return nil
+	}
+	if err := w.flushPart(); err != nil {
+		return err
+	}
+	return w.waitForUploads()
 }
 
 func (w *writer) Cancel() error {
@@ -1253,26 +1318,25 @@ func (w *writer) Cancel() error {
 		return err
 	}
 	w.cancelled = true
-	_, err := w.driver.S3.AbortMultipartUpload(&s3.AbortMultipartUploadInput{
-		Bucket:   aws.String(w.driver.Bucket),
-		Key:      aws.String(w.key),
-		UploadId: aws.String(w.uploadID),
-	})
-	return err
+	_ = w.waitForUploads()
+	return w.abort()
 }
 
 func (w *writer) Commit() error {
 	if err := w.done(); err != nil {
 		return err
 	}
-	err := w.flushPart()
-	if err != nil {
+	if err := w.flushPart(); err != nil {
+		return err
+	}
+	if err := w.waitForUploads(); err != nil {
+		w.abort()
 		return err
 	}
 	w.committed = true
 
 	var completedUploadedParts completedParts
-	for _, part := range w.parts {
+	for _, part := range w.completedParts() {
 		completedUploadedParts = append(completedUploadedParts, &s3.CompletedPart{
 			ETag:       part.ETag,
 			PartNumber: part.PartNumber,
@@ -1281,7 +1345,7 @@ func (w *writer) Commit() error {
 
 	sort.Sort(completedUploadedParts)
 
-	_, err = w.driver.S3.CompleteMultipartUpload(&s3.CompleteMultipartUploadInput{
+	_, err := w.driver.S3.CompleteMultipartUpload(&s3.CompleteMultipartUploadInput{
 		Bucket:   aws.String(w.driver.Bucket),
 		Key:      aws.String(w.key),
 		UploadId: aws.String(w.uploadID),
@@ -1290,11 +1354,7 @@ func (w *writer) Commit() error {
 		},
 	})
 	if err != nil {
-		w.driver.S3.AbortMultipartUpload(&s3.AbortMultipartUploadInput{
-			Bucket:   aws.String(w.driver.Bucket),
-			Key:      aws.String(w.key),
-			UploadId: aws.String(w.uploadID),
-		})
+		w.abort()
 		return err
 	}
 	return nil
@@ -1304,9 +1364,10 @@ func (w *writer) reset() {
 	w.buf.Reset()
 	w.parts = nil
 	w.size = 0
+	w.nextPartNumber = 1
 }
 
-// flushPart writes at most one configured chunk from the buffer to S3.
+// flushPart starts uploading at most one configured chunk from the buffer to S3.
 // It is called by Write when a full chunk is buffered and by Close/Commit
 // to flush any remaining final part.
 func (w *writer) flushPart() error {
@@ -1314,26 +1375,79 @@ func (w *writer) flushPart() error {
 		return nil
 	}
 
-	part := bytes.NewReader(w.buf.Next(int(w.driver.ChunkSize)))
-	partSize := part.Len()
-	partNumber := aws.Int64(int64(len(w.parts) + 1))
-	resp, err := w.driver.S3.UploadPart(&s3.UploadPartInput{
-		Bucket:     aws.String(w.driver.Bucket),
-		Key:        aws.String(w.key),
-		PartNumber: partNumber,
-		UploadId:   aws.String(w.uploadID),
-		Body:       part,
-	})
-	if err != nil {
-		return err
+	partSize := w.buf.Len()
+	if chunkSize := int(w.driver.ChunkSize); partSize > chunkSize {
+		partSize = chunkSize
 	}
-	w.parts = append(w.parts, &s3.Part{
-		ETag:       resp.ETag,
-		PartNumber: partNumber,
-		Size:       aws.Int64(int64(partSize)),
-	})
-	w.size += int64(partSize)
+	part := make([]byte, partSize)
+	copy(part, w.buf.Next(partSize))
+	partNumber := aws.Int64(w.nextPartNumber)
+	w.nextPartNumber++
+	w.uploadPart(partNumber, part)
 	return nil
+}
+
+func (w *writer) uploadPart(partNumber *int64, part []byte) {
+	w.uploadLimiter <- struct{}{}
+	w.uploadWG.Add(1)
+	go func() {
+		defer w.uploadWG.Done()
+		defer func() { <-w.uploadLimiter }()
+
+		resp, err := w.driver.S3.UploadPart(&s3.UploadPartInput{
+			Bucket:     aws.String(w.driver.Bucket),
+			Key:        aws.String(w.key),
+			PartNumber: partNumber,
+			UploadId:   aws.String(w.uploadID),
+			Body:       bytes.NewReader(part),
+		})
+		if err != nil {
+			w.recordUploadErr(err)
+			return
+		}
+
+		w.uploadMu.Lock()
+		w.parts = append(w.parts, &s3.Part{
+			ETag:       resp.ETag,
+			PartNumber: partNumber,
+			Size:       aws.Int64(int64(len(part))),
+		})
+		w.uploadMu.Unlock()
+	}()
+}
+
+func (w *writer) completedParts() []*s3.Part {
+	w.uploadMu.Lock()
+	defer w.uploadMu.Unlock()
+	return append([]*s3.Part(nil), w.parts...)
+}
+
+func (w *writer) recordUploadErr(err error) {
+	w.uploadMu.Lock()
+	defer w.uploadMu.Unlock()
+	if w.uploadErr == nil {
+		w.uploadErr = err
+	}
+}
+
+func (w *writer) firstUploadErr() error {
+	w.uploadMu.Lock()
+	defer w.uploadMu.Unlock()
+	return w.uploadErr
+}
+
+func (w *writer) waitForUploads() error {
+	w.uploadWG.Wait()
+	return w.firstUploadErr()
+}
+
+func (w *writer) abort() error {
+	_, err := w.driver.S3.AbortMultipartUpload(&s3.AbortMultipartUploadInput{
+		Bucket:   aws.String(w.driver.Bucket),
+		Key:      aws.String(w.key),
+		UploadId: aws.String(w.uploadID),
+	})
+	return err
 }
 
 func (w *writer) done() error {
